@@ -38,10 +38,28 @@ from maapetit.agent.navigation.line_contour import (
     _MIN_FORWARD_REACH_PX,
     _check_offtrack_reacquire,
     _check_overshot_side_arm,
+    _best_frontier,
+    _frontier_points,
     _geodesic_bfs,
-    _sample_frontier_point,
 )
 from maapetit.agent.tree_chopping_vision import PLAYER_TILE_CENTER_XY
+
+
+def _sample_frontier_point(
+    dist_map: npt.NDArray[np.float32],
+    region: npt.NDArray[np.bool_],
+    arc_cells: float,
+    *,
+    player_xy: tuple[float, float],
+    scale: int,
+) -> tuple[float, float, float]:
+    """Pick the best forward frontier cluster, compatible with the older water-edge caller."""
+    best = _best_frontier(
+        _frontier_points(dist_map, region, arc_cells, player_xy=player_xy, scale=scale)
+    )
+    if best is None:
+        return (player_xy[0], max(0.0, player_xy[1] - 120.0), 0.0)
+    return (best.x, best.y, best.bearing)
 
 # Screen-space stand-off (1280x720 px) from the water/land boundary onto the bank. Fifty pixels
 # keeps the character close enough to the bank lip; larger offsets left some side casts out of reach
@@ -409,8 +427,8 @@ def plan_water_edge_contour_2d(
 
     near_cells = max(10.0, float(lookahead_px)) / scale
     far_cells = max(24.0, float(preview_px)) / scale
-    tx, ty, b_near = _sample_frontier_point(dist_map, max_d_cells, near_cells, player_xy=(px, py), scale=scale)
-    ptx, pty, b_far = _sample_frontier_point(dist_map, max_d_cells, far_cells, player_xy=(px, py), scale=scale)
+    tx, ty, b_near = _sample_frontier_point(dist_map, ribbon, near_cells, player_xy=(px, py), scale=scale)
+    ptx, pty, b_far = _sample_frontier_point(dist_map, ribbon, far_cells, player_xy=(px, py), scale=scale)
 
     if locked_water_side in (-1, 1):
         planned_side = detect_water_side(
