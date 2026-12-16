@@ -365,8 +365,8 @@ def confirm_cast_entered(
     vision: FishingVisionProtocol,
     *,
     initial_frame: Frame | None = None,
-    timeout_s: float = 2.2,
-    poll_s: float = 0.12,
+    timeout_s: float = 1.5,
+    poll_s: float = 0.05,
 ) -> CastConfirmOutcome:
     """Confirm that a cast entered the fishing state (bottom-right Tab disappears)."""
     check_frame = initial_frame if initial_frame is not None else runtime.capture()
@@ -640,7 +640,7 @@ def wait_for_bite(
                     "hit": False,
                 },
             )
-        runtime.sleep(0.06)
+        runtime.sleep(0.04)
 
     if runtime.stopped:
         return BiteStopped()
@@ -781,7 +781,7 @@ def settle_catch_outcome(
         caught_name, caught_radiant = None, False
         if record_harvest or screenshot_dir is not None or detect_radiant:
             if not toast_frames:
-                runtime.sleep(0.25)
+                runtime.sleep(0.08)
             catch_info = _fv.recognize_catch_info(
                 runtime,
                 toast_frames=toast_frames,

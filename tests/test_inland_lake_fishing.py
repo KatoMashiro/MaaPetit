@@ -490,9 +490,11 @@ class InlandFishingVisionTests(unittest.TestCase):
         runtime = SimpleNamespace(stopped=False, controller=object(), sleep=lambda _s: None, log=lambda *_a, **_kw: None)
         adapter = SimpleNamespace(
             foreground=lambda: True,
-            bindings={},
+            bindings={"forward": SimpleNamespace(kind="key", code=87)},
+            check=lambda: None,
             wait=lambda *_a, **_kw: None,
             _down=lambda *_a, **_kw: None,
+            release_key=lambda *_a, **_kw: None,
             _up=lambda *_a, **_kw: None,
         )
         blank = np.zeros((720, 1280, 3), dtype=np.uint8)
@@ -504,9 +506,17 @@ class InlandFishingVisionTests(unittest.TestCase):
         p_sym = LineContour2DPlan(found=True, at_dead_end=False, bearing_deg=82.0, preview_bearing_deg=82.0, reach_px=180.0)
         patrol.step(runtime, adapter, blank, p_sym, now=1.2, align_camera=True, loop_at_end=True, has_fish_candidate=False, enable_sprint=False)
         self.assertLess(cam_moves[-1], 0)
-        # Tick 3: after corner completes, a Z-bend / overshoot arm at +65 deg (< 75 deg) MUST unlock and turn right (NOT keep spinning left 180°!)
+        # Tick 3: while the pivot is still in progress the lock holds (keep turning left toward the line).
+        p_mid = LineContour2DPlan(found=True, at_dead_end=False, bearing_deg=65.0, preview_bearing_deg=65.0, reach_px=180.0)
+        patrol.step(runtime, adapter, blank, p_mid, now=1.4, align_camera=True, loop_at_end=True, has_fish_candidate=False, enable_sprint=False)
+        self.assertLess(cam_moves[-1], 0)
+        # Tick 4: the line is aligned again (|bearing| <= 38 deg) -> the pivot episode ends, lock clears.
+        p_ok = LineContour2DPlan(found=True, at_dead_end=False, bearing_deg=0.0, preview_bearing_deg=0.0, reach_px=180.0)
+        patrol.step(runtime, adapter, blank, p_ok, now=1.6, align_camera=True, loop_at_end=True, has_fish_candidate=False, enable_sprint=False)
+        self.assertEqual(patrol.pivot_lock_sign, 0)
+        # Tick 5: a later Z-bend / overshoot arm at +65 deg starts a fresh pivot to the RIGHT.
         p_zbend = LineContour2DPlan(found=True, at_dead_end=False, bearing_deg=65.0, preview_bearing_deg=65.0, reach_px=180.0)
-        patrol.step(runtime, adapter, blank, p_zbend, now=1.4, align_camera=True, loop_at_end=True, has_fish_candidate=False, enable_sprint=False)
+        patrol.step(runtime, adapter, blank, p_zbend, now=1.8, align_camera=True, loop_at_end=True, has_fish_candidate=False, enable_sprint=False)
         self.assertGreater(cam_moves[-1], 0)
 
     def test_issue_497_cv_spatial_gating_drops_disconnected_bridge_island_and_keeps_connected_corner(self) -> None:
@@ -896,11 +906,20 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                             fish_detector_fn=detect, aim_side_effect=aim,
                             reel_side_effect=lambda *_a, **_kw: CastCaught(name="鲤鱼"),
                         )
-                    self.assertEqual(len(aimed), 2, aimed)
-                    self.assertGreater(aimed[1].cy, aimed[0].cy)
-                    self.assertLess(aimed[1].dist_to_player, aimed[0].dist_to_player)
-                    self.assertEqual(result.catches, int(second_result == "hit_cast"))
-                    self.assertEqual(result.casts, result.catches)
+                    if second_result == "cancelled":
+                        # E-1e keeps retrying a clamped target a few times while stepping closer
+                        # (route recast + one ahead-step retry + alt target) before giving up.
+                        self.assertGreaterEqual(len(aimed), 2, aimed)
+                        self.assertGreater(aimed[1].cy, aimed[0].cy)
+                        self.assertLess(aimed[1].dist_to_player, aimed[0].dist_to_player)
+                        self.assertEqual(result.catches, 0)
+                        self.assertEqual(result.casts, 0)
+                    else:
+                        self.assertEqual(len(aimed), 2, aimed)
+                        self.assertGreater(aimed[1].cy, aimed[0].cy)
+                        self.assertLess(aimed[1].dist_to_player, aimed[0].dist_to_player)
+                        self.assertEqual(result.catches, 1)
+                        self.assertEqual(result.casts, 1)
 
     def test_range_retry_reuses_white_line_and_shore_approach(self) -> None:
         world = _VirtualTileWorld(
@@ -1180,31 +1199,39 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         cv2.circle(ripple, center, 30, (220, 220, 220), 5)
         far = FishShadow(cx=1060.0, cy=350.0, area_px=900, peak_contrast=75.0, box=(1020, 325, 80, 50),
                          dist_to_player=420.0, is_gold=False, source="ai_fish")
-        for at in (1.5, 3.5, None):
-            with self.subTest(ripple_at=at):
-                check, reset = ilf._make_inland_escape_checker(lambda _: [far], center, segment_frame=lambda _: seg)
-                self.assertFalse(check(ripple, 0.25, 0.0))  # initial splash
-                for t in (1.5, 2.7, 3.1, 3.5):
-                    self.assertEqual(check(ripple if t == at else frame, t, 0.0), at is None and t == 3.5)
-                if at is not None:
-                    reset()  # clearing a popup does not start a new cast
-                    for t in (7.6, 8.0, 8.4, 12.0, 13.0, 14.0):
-                        self.assertFalse(check(frame, t, 0.0))
+        # 1. No nibble cue at all after the grace window -> 4 idle checks retract the cast (~3.9 s).
+        check, _reset = ilf._make_inland_escape_checker(lambda _: [far], center, segment_frame=lambda _: seg)
+        self.assertFalse(check(frame, 0.25, 0.0))  # initial splash / grace window
+        for t in (2.7, 3.1, 3.5):
+            self.assertFalse(check(frame, t, 0.0))
+        self.assertTrue(check(frame, 3.9, 0.0))
+        # 2. A ripple ring around the bobber after the landing splash is a nibble cue: it resets the
+        #    idle streak, so the retract is pushed back 4 checks past the last ripple.
+        check_r, _reset_r = ilf._make_inland_escape_checker(lambda _: [far], center, segment_frame=lambda _: seg)
+        self.assertFalse(check_r(frame, 2.7, 0.0))   # idle 1
+        self.assertFalse(check_r(ripple, 3.1, 0.0))  # ripple cue -> hold (idle reset)
+        self.assertFalse(check_r(frame, 3.5, 0.0))   # idle 1
+        self.assertFalse(check_r(frame, 3.9, 0.0))   # idle 2
+        self.assertFalse(check_r(frame, 4.3, 0.0))   # idle 3
+        self.assertTrue(check_r(frame, 4.7, 0.0))    # idle 4 -> retract
 
     def test_grazed_cast_escape_checker_triggers_fast_and_recasts_once(self) -> None:
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         drop_xy = (850, 400)
 
-        # 1. Fish visibly grazed and swimming away (144px -> 150px -> 157px) triggers fast escape (~3.3s).
+        # 1. Fish visibly grazed and swimming away (144px -> 150px -> 157px): no nibble cue survives
+        #    4 idle checks after the grace window, so the cast retracts at ~3.9 s.
         drifting_seq = iter([
             [FishShadow(cx=992.0, cy=425.0, area_px=900, peak_contrast=75.0, box=(950, 400, 80, 50), dist_to_player=352.0, is_gold=False, source="ai_fish")],
             [FishShadow(cx=980.0, cy=475.0, area_px=900, peak_contrast=75.0, box=(940, 450, 80, 50), dist_to_player=340.0, is_gold=False, source="ai_fish")],
             [FishShadow(cx=955.0, cy=517.0, area_px=900, peak_contrast=75.0, box=(915, 492, 80, 50), dist_to_player=329.0, is_gold=False, source="ai_fish")],
+            [FishShadow(cx=930.0, cy=540.0, area_px=900, peak_contrast=75.0, box=(890, 515, 80, 50), dist_to_player=318.0, is_gold=False, source="ai_fish")],
         ])
         chk, _ = ilf._make_inland_escape_checker(lambda _f: next(drifting_seq), drop_xy)
         self.assertFalse(chk(frame, 102.7, 100.0))
         self.assertFalse(chk(frame, 103.1, 100.0))
-        self.assertTrue(chk(frame, 103.5, 100.0))
+        self.assertFalse(chk(frame, 103.5, 100.0))
+        self.assertTrue(chk(frame, 103.9, 100.0))
 
         # 2. Fish actively swimming closer toward bobber (155px -> 130px -> 105px) must NOT falsely escape.
         approaching_seq = iter([
@@ -1217,16 +1244,13 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         self.assertFalse(chk2(frame, 103.1, 100.0))
         self.assertFalse(chk2(frame, 103.5, 100.0))
 
-        # 3. Empty detection frame respects extended grace period (11.5s + 5 streaks) so biting fish aren't yanked early,
-        #    and skips empty retraction completely if water segmentation collapsed.
+        # 3. Empty detection frames: with no segmentation and no bobber the cue classifier sees no
+        #    nibble after the grace window -> 4 idle checks retract (~3.9 s).
         chk3, _ = ilf._make_inland_escape_checker(lambda _f: [], drop_xy)
-        self.assertFalse(chk3(frame, 105.5, 100.0))
-        self.assertFalse(chk3(frame, 110.0, 100.0))
-        self.assertFalse(chk3(frame, 111.6, 100.0))
-        self.assertFalse(chk3(frame, 112.0, 100.0))
-        self.assertFalse(chk3(frame, 112.4, 100.0))
-        self.assertFalse(chk3(frame, 112.8, 100.0))
-        self.assertTrue(chk3(frame, 113.2, 100.0))
+        self.assertFalse(chk3(frame, 102.7, 100.0))
+        self.assertFalse(chk3(frame, 103.1, 100.0))
+        self.assertFalse(chk3(frame, 103.5, 100.0))
+        self.assertTrue(chk3(frame, 103.9, 100.0))
 
         collapsed_seg = InlandSegResult(
             white_line_mask=np.zeros((720, 1280), dtype=np.uint8),
@@ -1274,20 +1298,27 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             segment_frame=lambda _f: fake_seg,
             detect_fish_with_water=lambda _f, _w: far_fish,
         )
-        # Check 1 records pending bobber (still on drop_xy); Check 2 confirms static bobber -> switches to (748, 332);
-        # Checks 2, 3, 4 see far_fish 382px away from real bobber -> triggers escape!
+        # Check 1 records pending bobber (fish still reads near the bogus drop_xy -> hold); Check 2 confirms
+        # the static bobber -> switches reference to (748, 332); the next 4 checks see no nibble cue there
+        # (far fish 382px away) -> retract on the 4th.
         self.assertFalse(chk_bob(bobber_frame, 102.7, 100.0))
         self.assertFalse(chk_bob(bobber_frame, 103.1, 100.0))
         self.assertFalse(chk_bob(bobber_frame, 103.5, 100.0))
-        self.assertTrue(chk_bob(bobber_frame, 103.9, 100.0))
+        self.assertFalse(chk_bob(bobber_frame, 103.9, 100.0))
+        self.assertTrue(chk_bob(bobber_frame, 104.3, 100.0))
 
-        # 5. Stale fish lingering at 90px away retracts after ESCAPE_STALE_CHECK_AFTER_S (7.5s).
+        # 5. A fish lingering at 90px away counts as a passive nibble cue only up to
+        #    ESCAPE_PASSIVE_CUE_MAX_S (8.5 s); after that 4 idle checks retract the cast.
         lingering = [FishShadow(cx=940.0, cy=400.0, area_px=900, peak_contrast=75.0, box=(910, 380, 60, 40), dist_to_player=300.0, is_gold=False, source="ai_fish")]
         chk_stale, _ = ilf._make_inland_escape_checker(lambda _f: lingering, drop_xy)
         self.assertFalse(chk_stale(frame, 103.0, 100.0))
         self.assertFalse(chk_stale(frame, 107.6, 100.0))
         self.assertFalse(chk_stale(frame, 108.0, 100.0))
-        self.assertTrue(chk_stale(frame, 108.4, 100.0))
+        self.assertFalse(chk_stale(frame, 108.4, 100.0))
+        self.assertFalse(chk_stale(frame, 108.8, 100.0))
+        self.assertFalse(chk_stale(frame, 109.2, 100.0))
+        self.assertFalse(chk_stale(frame, 109.6, 100.0))
+        self.assertTrue(chk_stale(frame, 110.0, 100.0))
 
         # 6. End-to-end: CastEscaped triggers an immediate recast and catches on the 2nd cast.
         cells = {(0, y): "path" for y in range(0, -5, -1)}
@@ -1532,7 +1563,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             patrol = ilf._ContinuousLinePatrol(plan_fn=lambda _img: straight_plan)
             wants: list[bool] = []
 
-            def _fake_sync(_rt, _ad, _fr, _now, *, want: bool) -> bool:
+            def _fake_sync(_rt, _ad, _fr, _now, *, want: bool, **_kw) -> bool:
                 wants.append(want)
                 patrol.currently_sprinting = want
                 return False

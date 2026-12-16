@@ -49,8 +49,10 @@ INLAND_LAND_BARRIER_MAX_SPAN_PX: float = 180.0
 _BARRIER_RAY_SAMPLES: int = 32
 
 SKIP_ZONE_RADIUS_PX: float = 110.0
-SKIP_ZONE_TTL_S: float = 14.0
-SKIP_ZONE_OUT_OF_RANGE_TTL_S: float = 8.0
+SKIP_ZONE_TTL_S: float = 7.0  # E-1c: 14s skip zones hid nearby fish for too long after one failure
+# Plan-C: out_of_range is retried after stepping forward; if it still fails, remember the
+# failed spot only briefly (4 s instead of 8 s) so a fish that stayed nearby can be retried.
+SKIP_ZONE_OUT_OF_RANGE_TTL_S: float = 4.0
 AHEAD_CANCEL_HALF_W_PX: float = 90.0
 AHEAD_CANCEL_MAX_Y_PX: float = 380.0
 
@@ -218,6 +220,32 @@ def detect_inland_fish_shadows(
                 ai_hits[dup_idx] = eh
 
     if not ai_hits:
+        # E-1c fallback pass: no fish found on the normal frame (dull rain/snow/dawn water, low
+        # contrast, small shadow) -> CLAHE local-contrast boost + lower confidence, keeping the
+        # same HUD/land/water masks. Verification (solid ring + pre-release recheck) still gates casts.
+        # E-1d: thresholds 0.20/0.24 -> 0.24/0.28. At 0.20 the pass kept handing the aim loop faint
+        # far-away shadows (areas ~1000-1800px) that sit outside the max cast radius.
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        enh = cv2.cvtColor(cv2.merge((clahe.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+        ai_hits = list(
+            fish_ai.detect(
+                enh,
+                conf_fish=0.24,
+                conf_gold=0.28,
+                min_y=65,
+                max_y=eff_max_y,
+                hud_mask=hud_and_land,
+                exclude_xy=exclude_xy,
+                water_mask=eff_water,
+                max_water_dist_px=INLAND_WATER_MAX_DIST_PX if eff_water is not None else None,
+                pier_mask=None,
+                player_xy=player_xy,
+            )
+        )
+
+    if not ai_hits:
         return []
 
     hsv_ai = (
@@ -357,15 +385,25 @@ def is_fish_separated_by_land_barrier(
     return False
 
 
-def is_ready_to_cast_inland(fish: FishShadow, *, water_mask: Frame | None = None) -> bool:
-    """Return True when the fish is inside the asymmetric cast band (tight upper for sunken ponds, unclipped lower)."""
+def is_ready_to_cast_inland(
+    fish: FishShadow,
+    *,
+    water_mask: Frame | None = None,
+    distance_tolerance: float = 1.0,
+) -> bool:
+    """Return True when the fish is inside the asymmetric cast band (tight upper for sunken ponds, unclipped lower).
+
+    `distance_tolerance` (>1.0) loosens only the distance limits; used to re-validate a
+    target after short aim-state camera shifts / confirmation frames where it may drift slightly.
+    """
+    tol = max(1.0, float(distance_tolerance))
     if is_fish_separated_by_land_barrier(fish, water_mask):
         return False
-    if fish.cy >= INLAND_READY_MIN_Y and fish.dist_to_player <= INLAND_READY_MAX_DIST_PX:
+    if fish.cy >= INLAND_READY_MIN_Y and fish.dist_to_player <= INLAND_READY_MAX_DIST_PX * tol:
         return True
-    if fish.cy >= INLAND_SIDE_READY_MIN_Y and fish.dist_to_player <= INLAND_SIDE_READY_MAX_DIST_PX:
+    if fish.cy >= INLAND_SIDE_READY_MIN_Y and fish.dist_to_player <= INLAND_SIDE_READY_MAX_DIST_PX * tol:
         return True
-    return fish.cy >= INLAND_LOWER_READY_MIN_Y and fish.dist_to_player <= INLAND_LOWER_READY_MAX_DIST_PX
+    return fish.cy >= INLAND_LOWER_READY_MIN_Y and fish.dist_to_player <= INLAND_LOWER_READY_MAX_DIST_PX * tol
 
 
 def inland_cancel_cooldown_s(cancel_reason: str | None) -> float:
