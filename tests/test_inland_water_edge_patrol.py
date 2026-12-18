@@ -22,13 +22,13 @@ class InlandPatrolStrategyOptionTests(unittest.TestCase):
         option = fishing["option"]["InlandLakeFishing_PatrolStrategy"]
         self.assertEqual(option["type"], "select")
         self.assertEqual(option["default_case"], "white_line")
-        self.assertEqual([c["name"] for c in option["cases"]], ["white_line", "water_edge"])
+        self.assertEqual([c["name"] for c in option["cases"]], ["white_line", "water_edge", "inner_bank"])
         self.assertEqual(
             {
                 c["name"]: c["pipeline_override"]["MaaPetit_InlandLakeFishing"]["custom_action_param"]["patrol_strategy"]
                 for c in option["cases"]
             },
-            {"white_line": "white_line", "water_edge": "water_edge"},
+            {"white_line": "white_line", "water_edge": "water_edge", "inner_bank": "inner_bank"},
         )
         # The selector sits directly above the cast-strategy selector in the task panel.
         self.assertEqual(
@@ -39,7 +39,7 @@ class InlandPatrolStrategyOptionTests(unittest.TestCase):
     def test_option_labels_are_localized(self) -> None:
         for lang in ("zh_cn", "en_us"):
             data = json.loads((ROOT / f"resource/i18n/{lang}.json").read_text(encoding="utf-8"))
-            for suffix in ("label", "description", "case.white_line", "case.water_edge"):
+            for suffix in ("label", "description", "case.white_line", "case.water_edge", "case.inner_bank"):
                 key = f"option.InlandLakeFishing_PatrolStrategy.{suffix}"
                 self.assertIn(key, data)
                 self.assertTrue(str(data[key]).strip())
@@ -50,6 +50,8 @@ class InlandPatrolStrategyOptionTests(unittest.TestCase):
         self.assertEqual(ilf._normalize_patrol_strategy("white_line"), "white_line")
         self.assertEqual(ilf._normalize_patrol_strategy("water_edge"), "water_edge")
         self.assertEqual(ilf._normalize_patrol_strategy("water-edge"), "water_edge")
+        self.assertEqual(ilf._normalize_patrol_strategy("inner_bank"), "inner_bank")
+        self.assertEqual(ilf._normalize_patrol_strategy("inner-bank"), "inner_bank")
         self.assertEqual(ilf._normalize_patrol_strategy("unknown"), "white_line")
 
 

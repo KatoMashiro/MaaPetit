@@ -1135,6 +1135,17 @@
               }
             }
           }
+        },
+        {
+          "name": "inner_bank",
+          "label": "$option.InlandLakeFishing_PatrolStrategy.case.inner_bank",
+          "pipeline_override": {
+            "MaaPetit_InlandLakeFishing": {
+              "custom_action_param": {
+                "patrol_strategy": "inner_bank"
+              }
+            }
+          }
         }
       ]
     },
